@@ -1,0 +1,29 @@
+services:
+  db:
+    image: postgres:16
+    container_name: cinemadesk_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: cinemadesk
+      POSTGRES_USER: cinemadesk
+      POSTGRES_PASSWORD: cinemadesk_pass
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cinemadesk_app
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://cinemadesk:cinemadesk_pass@db:5432/cinemadesk
+    ports:
+      - "8000:8000"
+    depends_on:
+      - db
+
+volumes:
+  pg_data:

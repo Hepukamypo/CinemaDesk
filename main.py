@@ -3,24 +3,66 @@ import hashlib
 import io
 import os
 import sqlite3
+import time
 from datetime import datetime, timedelta
 from typing import Optional
 
+import psycopg2
+import psycopg2.extras
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 DB_PATH = os.getenv("CINEMADESK_DB", "cinemadesk.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+IS_PG = DATABASE_URL.startswith("postgres")
 CLEANUP_BUFFER_MINUTES = 15
 
-app = FastAPI(title="CinemaDesk", version="0.1.0")
+app = FastAPI(title="CinemaDesk", version="0.2.0")
 
 
-def get_conn() -> sqlite3.Connection:
+class DBWrapper:
+    """Unified wrapper for SQLite and PostgreSQL connections."""
+
+    def __init__(self, conn, is_pg: bool):
+        self.conn = conn
+        self.is_pg = is_pg
+
+    def _q(self, sql: str) -> str:
+        return sql.replace("?", "%s") if self.is_pg else sql
+
+    def execute(self, sql: str, params: tuple = ()):
+        cur = self.conn.cursor()
+        cur.execute(self._q(sql), params)
+        return cur
+
+    def executemany(self, sql: str, seq):
+        cur = self.conn.cursor()
+        cur.executemany(self._q(sql), seq)
+        return cur
+
+    def commit(self):
+        self.conn.commit()
+
+    def close(self):
+        self.conn.close()
+
+
+def get_conn() -> DBWrapper:
+    if IS_PG:
+        last_err = None
+        for _ in range(15):
+            try:
+                conn = psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor)
+                return DBWrapper(conn, True)
+            except Exception as exc:
+                last_err = exc
+                time.sleep(1)
+        raise RuntimeError(f"Cannot connect to PostgreSQL: {last_err}")
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    return DBWrapper(conn, False)
 
 
 def hash_password(password: str) -> str:
@@ -28,61 +70,71 @@ def hash_password(password: str) -> str:
 
 
 def init_db() -> None:
-    conn = get_conn()
+    db = get_conn()
     try:
-        conn.executescript(
-            """
+        pk = "SERIAL PRIMARY KEY" if db.is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        stmts = [
+            f"""
             CREATE TABLE IF NOT EXISTS films (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 title TEXT NOT NULL,
                 genre TEXT NOT NULL,
                 duration_min INTEGER NOT NULL CHECK (duration_min > 0),
                 age_rating TEXT NOT NULL
-            );
-
+            )
+            """,
+            f"""
             CREATE TABLE IF NOT EXISTS halls (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 name TEXT NOT NULL UNIQUE,
                 rows_count INTEGER NOT NULL CHECK (rows_count > 0),
                 seats_per_row INTEGER NOT NULL CHECK (seats_per_row > 0)
-            );
-
+            )
+            """,
+            f"""
             CREATE TABLE IF NOT EXISTS sessions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 film_id INTEGER NOT NULL REFERENCES films(id) ON DELETE CASCADE,
                 hall_id INTEGER NOT NULL REFERENCES halls(id) ON DELETE CASCADE,
                 start_time TEXT NOT NULL,
                 price REAL NOT NULL CHECK (price >= 0)
-            );
-
+            )
+            """,
+            f"""
             CREATE TABLE IF NOT EXISTS tickets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                 row_num INTEGER NOT NULL CHECK (row_num > 0),
                 seat_num INTEGER NOT NULL CHECK (seat_num > 0),
                 buyer_name TEXT NOT NULL,
                 sold_at TEXT NOT NULL,
                 UNIQUE (session_id, row_num, seat_num)
-            );
-
+            )
+            """,
+            f"""
             CREATE TABLE IF NOT EXISTS staff (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 login TEXT NOT NULL UNIQUE,
                 password_hash TEXT NOT NULL,
                 role TEXT NOT NULL CHECK (role IN ('cashier', 'admin'))
-            );
-            """
-        )
+            )
+            """,
+        ]
+        for s in stmts:
+            db.execute(s)
 
-        # Seed initial data if empty
-        if conn.execute("SELECT COUNT(*) FROM halls").fetchone()[0] == 0:
-            conn.executemany(
+        def count_rows(table: str) -> int:
+            row = db.execute(f"SELECT COUNT(*) AS cnt FROM {table}").fetchone()
+            return row["cnt"]
+
+        if count_rows("halls") == 0:
+            db.executemany(
                 "INSERT INTO halls (name, rows_count, seats_per_row) VALUES (?, ?, ?)",
                 [("Зал 1 (IMAX)", 5, 8), ("Зал 2 (Комфорт)", 4, 6)],
             )
 
-        if conn.execute("SELECT COUNT(*) FROM staff").fetchone()[0] == 0:
-            conn.executemany(
+        if count_rows("staff") == 0:
+            db.executemany(
                 "INSERT INTO staff (login, password_hash, role) VALUES (?, ?, ?)",
                 [
                     ("admin", hash_password("admin123"), "admin"),
@@ -90,8 +142,8 @@ def init_db() -> None:
                 ],
             )
 
-        if conn.execute("SELECT COUNT(*) FROM films").fetchone()[0] == 0:
-            conn.executemany(
+        if count_rows("films") == 0:
+            db.executemany(
                 "INSERT INTO films (title, genre, duration_min, age_rating) VALUES (?, ?, ?, ?)",
                 [
                     ("Интерстеллар", "Фантастика", 169, "12+"),
@@ -100,9 +152,9 @@ def init_db() -> None:
                 ],
             )
 
-        if conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0:
+        if count_rows("sessions") == 0:
             today = datetime.now().strftime("%Y-%m-%d")
-            conn.executemany(
+            db.executemany(
                 "INSERT INTO sessions (film_id, hall_id, start_time, price) VALUES (?, ?, ?, ?)",
                 [
                     (1, 1, f"{today}T14:00", 450.0),
@@ -111,9 +163,9 @@ def init_db() -> None:
                 ],
             )
 
-        conn.commit()
+        db.commit()
     finally:
-        conn.close()
+        db.close()
 
 
 init_db()
@@ -129,7 +181,7 @@ class FilmCreate(BaseModel):
 class SessionCreate(BaseModel):
     film_id: int
     hall_id: int
-    start_time: str  # ISO YYYY-MM-DDTHH:MM
+    start_time: str
     price: float = Field(..., ge=0)
 
 
@@ -145,16 +197,27 @@ class LoginRequest(BaseModel):
     password: str
 
 
+def insert_and_fetch(db: DBWrapper, table: str, insert_sql: str, params: tuple) -> dict:
+    if db.is_pg:
+        row = db.execute(f"{insert_sql} RETURNING *", params).fetchone()
+        db.commit()
+        return dict(row)
+    cur = db.execute(insert_sql, params)
+    db.commit()
+    row = db.execute(f"SELECT * FROM {table} WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "service": "CinemaDesk"}
+    return {"status": "ok", "service": "CinemaDesk", "db": "postgresql" if IS_PG else "sqlite"}
 
 
 @app.post("/api/auth/login")
 def login(payload: LoginRequest):
-    conn = get_conn()
+    db = get_conn()
     try:
-        user = conn.execute(
+        user = db.execute(
             "SELECT id, login, password_hash, role FROM staff WHERE login = ?",
             (payload.login,),
         ).fetchone()
@@ -162,50 +225,46 @@ def login(payload: LoginRequest):
             raise HTTPException(status_code=401, detail="Неверный логин или пароль")
         return {"id": user["id"], "login": user["login"], "role": user["role"]}
     finally:
-        conn.close()
+        db.close()
 
 
 @app.get("/api/films")
 def list_films():
-    conn = get_conn()
+    db = get_conn()
     try:
-        rows = conn.execute("SELECT * FROM films ORDER BY id").fetchall()
+        rows = db.execute("SELECT * FROM films ORDER BY id").fetchall()
         return [dict(r) for r in rows]
     finally:
-        conn.close()
+        db.close()
 
 
 @app.post("/api/films", status_code=201)
 def create_film(film: FilmCreate):
-    conn = get_conn()
+    db = get_conn()
     try:
-        cur = conn.execute(
+        return insert_and_fetch(
+            db,
+            "films",
             "INSERT INTO films (title, genre, duration_min, age_rating) VALUES (?, ?, ?, ?)",
             (film.title.strip(), film.genre.strip(), film.duration_min, film.age_rating.strip()),
         )
-        conn.commit()
-        row = conn.execute("SELECT * FROM films WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return dict(row)
     finally:
-        conn.close()
+        db.close()
 
 
 @app.get("/api/halls")
 def list_halls():
-    conn = get_conn()
+    db = get_conn()
     try:
-        rows = conn.execute("SELECT * FROM halls ORDER BY id").fetchall()
-        return [
-            {**dict(r), "total_seats": r["rows_count"] * r["seats_per_row"]}
-            for r in rows
-        ]
+        rows = db.execute("SELECT * FROM halls ORDER BY id").fetchall()
+        return [{**dict(r), "total_seats": r["rows_count"] * r["seats_per_row"]} for r in rows]
     finally:
-        conn.close()
+        db.close()
 
 
 @app.get("/api/sessions")
 def list_sessions(date: Optional[str] = Query(default=None, description="YYYY-MM-DD")):
-    conn = get_conn()
+    db = get_conn()
     try:
         query = """
             SELECT s.id, s.start_time, s.price,
@@ -220,10 +279,10 @@ def list_sessions(date: Optional[str] = Query(default=None, description="YYYY-MM
             query += " WHERE substr(s.start_time, 1, 10) = ?"
             params = (date,)
         query += " ORDER BY s.start_time ASC"
-        rows = conn.execute(query, params).fetchall()
+        rows = db.execute(query, params).fetchall()
         return [dict(r) for r in rows]
     finally:
-        conn.close()
+        db.close()
 
 
 @app.post("/api/sessions", status_code=201)
@@ -233,18 +292,18 @@ def create_session(payload: SessionCreate):
     except ValueError:
         raise HTTPException(status_code=400, detail="Неверный формат времени (ожидается YYYY-MM-DDTHH:MM)")
 
-    conn = get_conn()
+    db = get_conn()
     try:
-        film = conn.execute("SELECT * FROM films WHERE id = ?", (payload.film_id,)).fetchone()
+        film = db.execute("SELECT * FROM films WHERE id = ?", (payload.film_id,)).fetchone()
         if not film:
             raise HTTPException(status_code=404, detail="Фильм не найден")
-        hall = conn.execute("SELECT * FROM halls WHERE id = ?", (payload.hall_id,)).fetchone()
+        hall = db.execute("SELECT * FROM halls WHERE id = ?", (payload.hall_id,)).fetchone()
         if not hall:
             raise HTTPException(status_code=404, detail="Зал не найден")
 
         new_end = new_start + timedelta(minutes=film["duration_min"] + CLEANUP_BUFFER_MINUTES)
 
-        existing = conn.execute(
+        existing = db.execute(
             """
             SELECT s.id, s.start_time, f.title, f.duration_min
             FROM sessions s
@@ -263,22 +322,21 @@ def create_session(payload: SessionCreate):
                     detail=f"Пересечение по залу с сеансом #{row['id']} («{row['title']}», начало {row['start_time']}) с учётом перерыва {CLEANUP_BUFFER_MINUTES} мин.",
                 )
 
-        cur = conn.execute(
+        return insert_and_fetch(
+            db,
+            "sessions",
             "INSERT INTO sessions (film_id, hall_id, start_time, price) VALUES (?, ?, ?, ?)",
             (payload.film_id, payload.hall_id, payload.start_time, payload.price),
         )
-        conn.commit()
-        created = conn.execute("SELECT * FROM sessions WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return dict(created)
     finally:
-        conn.close()
+        db.close()
 
 
 @app.get("/api/sessions/{session_id}/seats")
 def get_session_seats(session_id: int):
-    conn = get_conn()
+    db = get_conn()
     try:
-        sess = conn.execute(
+        sess = db.execute(
             """
             SELECT s.id, s.start_time, s.price, f.title, f.age_rating,
                    h.name AS hall_name, h.rows_count, h.seats_per_row
@@ -292,21 +350,21 @@ def get_session_seats(session_id: int):
         if not sess:
             raise HTTPException(status_code=404, detail="Сеанс не найден")
 
-        sold = conn.execute(
+        sold = db.execute(
             "SELECT row_num, seat_num FROM tickets WHERE session_id = ?",
             (session_id,),
         ).fetchall()
         occupied = [{"row": r["row_num"], "seat": r["seat_num"]} for r in sold]
         return {**dict(sess), "occupied": occupied}
     finally:
-        conn.close()
+        db.close()
 
 
 @app.post("/api/tickets", status_code=201)
 def sell_ticket(payload: TicketCreate):
-    conn = get_conn()
+    db = get_conn()
     try:
-        sess = conn.execute(
+        sess = db.execute(
             """
             SELECT s.id, s.price, h.rows_count, h.seats_per_row
             FROM sessions s
@@ -326,32 +384,30 @@ def sell_ticket(payload: TicketCreate):
 
         sold_at = datetime.now().isoformat(timespec="seconds")
         try:
-            cur = conn.execute(
-                """
-                INSERT INTO tickets (session_id, row_num, seat_num, buyer_name, sold_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
+            ticket = insert_and_fetch(
+                db,
+                "tickets",
+                "INSERT INTO tickets (session_id, row_num, seat_num, buyer_name, sold_at) VALUES (?, ?, ?, ?, ?)",
                 (payload.session_id, payload.row_num, payload.seat_num, payload.buyer_name.strip(), sold_at),
             )
-            conn.commit()
-        except sqlite3.IntegrityError:
+        except (sqlite3.IntegrityError, psycopg2.IntegrityError):
+            db.conn.rollback()
             raise HTTPException(status_code=409, detail="Это место на выбранный сеанс уже продано")
 
-        ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return {**dict(ticket), "price": sess["price"]}
+        return {**ticket, "price": sess["price"]}
     finally:
-        conn.close()
+        db.close()
 
 
 @app.get("/api/reports/revenue")
 def report_revenue():
-    conn = get_conn()
+    db = get_conn()
     try:
-        rows = conn.execute(
+        rows = db.execute(
             """
             SELECT f.id, f.title,
                    COUNT(t.id) AS tickets_sold,
-                   COALESCE(SUM(s.price), 0) AS total_revenue
+                   COALESCE(SUM(CASE WHEN t.id IS NOT NULL THEN s.price ELSE 0 END), 0) AS total_revenue
             FROM films f
             LEFT JOIN sessions s ON s.film_id = f.id
             LEFT JOIN tickets t ON t.session_id = s.id
@@ -363,14 +419,14 @@ def report_revenue():
         grand_total = sum(item["total_revenue"] for item in items)
         return {"items": items, "grand_total": grand_total}
     finally:
-        conn.close()
+        db.close()
 
 
 @app.get("/api/reports/occupancy")
 def report_occupancy():
-    conn = get_conn()
+    db = get_conn()
     try:
-        rows = conn.execute(
+        rows = db.execute(
             """
             SELECT s.id AS session_id, f.title AS film_title, h.name AS hall_name,
                    s.start_time,
@@ -380,7 +436,7 @@ def report_occupancy():
             JOIN films f ON f.id = s.film_id
             JOIN halls h ON h.id = s.hall_id
             LEFT JOIN tickets t ON t.session_id = s.id
-            GROUP BY s.id
+            GROUP BY s.id, f.title, h.name, s.start_time, h.rows_count, h.seats_per_row
             ORDER BY s.start_time
             """
         ).fetchall()
@@ -391,7 +447,7 @@ def report_occupancy():
             result.append(d)
         return result
     finally:
-        conn.close()
+        db.close()
 
 
 @app.get("/api/reports/revenue.csv")
