@@ -213,6 +213,12 @@ def health():
     return {"status": "ok", "service": "CinemaDesk", "db": "postgresql" if IS_PG else "sqlite"}
 
 
+@app.get("/api/info")
+def info():
+    """Return application metadata and current release version."""
+    return {"service": "CinemaDesk", "version": "0.2.1", "status": "ok"}
+
+
 @app.post("/api/auth/login")
 def login(payload: LoginRequest):
     db = get_conn()
