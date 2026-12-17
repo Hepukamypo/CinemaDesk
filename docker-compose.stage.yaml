@@ -1,0 +1,31 @@
+services:
+  db:
+    image: postgres:16
+    container_name: cinemadesk_db
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cinemadesk -d cinemadesk"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    image: hepuka/cinemadesk-app:${APP_TAG:-latest}
+    container_name: cinemadesk_app
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pg_data:
