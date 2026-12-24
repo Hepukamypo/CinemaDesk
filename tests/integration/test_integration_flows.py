@@ -72,5 +72,6 @@ def test_reports_revenue_csv_export(client):
     resp = client.get("/api/reports/revenue.csv")
     assert resp.status_code == 200
     assert "text/csv" in resp.headers["content-type"]
-    assert "Фильм;Продано билетов;Выручка" in resp.text
-    assert "Интерстеллар;1;450.00" in resp.text
+    assert "Фильм;Продано билетов;Выручка (руб.)" in resp.text
+    assert "Интерстеллар;1;450" in resp.text
+    assert "ИТОГО;;450" in resp.text
