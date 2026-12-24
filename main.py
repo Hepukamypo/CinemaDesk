@@ -119,6 +119,13 @@ def init_db() -> None:
                 role TEXT NOT NULL CHECK (role IN ('cashier', 'admin'))
             )
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS promocodes (
+                id {pk},
+                code TEXT NOT NULL UNIQUE,
+                discount_percent INTEGER NOT NULL CHECK (discount_percent > 0 AND discount_percent <= 100)
+            )
+            """,
         ]
         for s in stmts:
             db.execute(s)
@@ -471,6 +478,40 @@ def export_revenue_csv():
         media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=revenue_report.csv"},
     )
+
+
+class PromocodeIn(BaseModel):
+    code: str = Field(..., min_length=1)
+    discount_percent: int = Field(..., gt=0, le=100)
+
+
+@app.post("/api/promocodes")
+def create_promocode(payload: PromocodeIn):
+    db = get_conn()
+    try:
+        try:
+            row = insert_and_fetch(
+                db,
+                "promocodes",
+                "INSERT INTO promocodes (code, discount_percent) VALUES (?, ?)",
+                (payload.code.strip().upper(), payload.discount_percent),
+            )
+        except (sqlite3.IntegrityError, psycopg2.IntegrityError):
+            db.conn.rollback()
+            raise HTTPException(status_code=409, detail="Промокод уже существует")
+        return row
+    finally:
+        db.close()
+
+
+@app.get("/api/promocodes")
+def list_promocodes():
+    db = get_conn()
+    try:
+        rows = db.execute("SELECT id, code, discount_percent FROM promocodes ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        db.close()
 
 
 @app.get("/", response_class=HTMLResponse)
